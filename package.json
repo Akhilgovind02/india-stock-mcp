@@ -3,16 +3,31 @@
   "version": "1.0.0",
   "description": "MCP server for Indian stock market — NSE/BSE quotes, MF NAV, fundamentals",
   "license": "MIT",
+  "author": "Akhil Govind",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Akhilgovind02/india-stock-mcp.git"
+  },
+  "keywords": ["mcp", "model-context-protocol", "stocks", "india", "nse", "bse", "nifty", "sensex", "mutual-funds", "claude"],
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "main": "dist/index.js",
   "bin": {
     "india-stock-mcp": "./dist/index.js"
   },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc",
     "dev": "tsx src/index.ts",
     "inspect": "npx @modelcontextprotocol/inspector tsx src/index.ts",
-    "start": "node dist/index.js"
+    "start": "node dist/index.js",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.29.0",
