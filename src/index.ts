@@ -12,11 +12,21 @@ const server = new McpServer({
 });
 
 function ok(data: unknown) {
-  return { content: [{ type: "text" as const, text: JSON.stringify(data, null, 2) }] };
+  // compact JSON — pretty-printing inflates client token usage 20-40% on large payloads
+  return { content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }
 function err(message: string) {
   return { content: [{ type: "text" as const, text: `Error: ${message}` }] };
 }
+
+// A stray rejection outside a tool handler (e.g. library-internal timer) must not
+// kill the stdio transport — log to stderr and keep serving
+process.on("unhandledRejection", (e) => console.error("unhandledRejection:", e));
+process.on("uncaughtException", (e) => console.error("uncaughtException:", e));
+
+// NSE's quote-equity endpoint currently 403s for everyone; after the first 403
+// skip the doomed NSE attempt for the rest of the session (saves a roundtrip per quote)
+let nseQuoteUnavailable = false;
 
 // ─── TOOL 1: get_quote ────────────────────────────────────────────────────────
 server.tool(
@@ -32,7 +42,7 @@ server.tool(
   async ({ symbol }) => {
     try {
       // Try NSE direct first for live data, fall back to Yahoo
-      if (!symbol.startsWith("^") && !symbol.includes(" ")) {
+      if (!nseQuoteUnavailable && !symbol.startsWith("^") && !symbol.includes(" ")) {
         try {
           const raw: any = await nse.getNSEQuote(symbol);
           const p = raw?.priceInfo;
@@ -54,7 +64,8 @@ server.tool(
             });
           }
           // missing price info — fall through to Yahoo
-        } catch {
+        } catch (e: any) {
+          if (String(e?.message ?? "").includes("403")) nseQuoteUnavailable = true;
           // fall through to Yahoo
         }
       }
@@ -303,13 +314,19 @@ server.tool(
   async ({ index }) => {
     try {
       const name = index.toUpperCase().trim();
-      // SENSEX and BSE indices come from Yahoo
-      const yahooMap: Record<string, string> = {
+      // Single alias table: values starting with "^" route to Yahoo (BSE indices),
+      // everything else is a canonical NSE index name looked up via listIndices
+      const INDEX_ALIASES: Record<string, string> = {
         "SENSEX": "^BSESN",
         "BSE SENSEX": "^BSESN",
+        "NIFTY": "NIFTY 50",
+        "BANKNIFTY": "NIFTY BANK",
+        "BANK NIFTY": "NIFTY BANK",
+        "FINNIFTY": "NIFTY FINANCIAL SERVICES",
       };
-      if (yahooMap[name]) {
-        const q: any = await yahoo.getQuote(yahooMap[name]);
+      const target = INDEX_ALIASES[name] ?? name;
+      if (target.startsWith("^")) {
+        const q: any = await yahoo.getQuote(target);
         return ok({
           source: "Yahoo Finance", index: name, price: q.regularMarketPrice,
           change: q.regularMarketChange, changePct: q.regularMarketChangePercent,
@@ -320,13 +337,6 @@ server.tool(
       }
       // All NSE indices from one listIndices call
       const all: any = await nse.listIndices();
-      const aliases: Record<string, string> = {
-        "NIFTY": "NIFTY 50",
-        "BANKNIFTY": "NIFTY BANK",
-        "BANK NIFTY": "NIFTY BANK",
-        "FINNIFTY": "NIFTY FINANCIAL SERVICES",
-      };
-      const target = aliases[name] ?? name;
       const match = (all?.data ?? []).find(
         (d: any) => d.index?.toUpperCase() === target || d.indexSymbol?.toUpperCase() === target
       );
@@ -374,8 +384,10 @@ server.tool(
 );
 
 // NIFTY 50 constituents for gainers/losers (NSE's own endpoint is no longer
-// publicly accessible; computed from live Yahoo quotes instead). List as of 2026 —
-// index reconstitutions may drop/add a symbol; failed fetches are skipped silently.
+// publicly accessible; computed from live Yahoo quotes instead).
+// MAINTENANCE: list verified 2026-06-12 (incl. TMCV/TMPV from Tata Motors demerger).
+// NSE reconstitutes the index ~2x/year — check niftyindices.com and update;
+// stale symbols are skipped silently, new constituents are simply missed.
 const NIFTY50_SYMBOLS = [
   "ADANIENT", "ADANIPORTS", "APOLLOHOSP", "ASIANPAINT", "AXISBANK",
   "BAJAJ-AUTO", "BAJFINANCE", "BAJAJFINSV", "BEL", "BHARTIARTL",
@@ -556,6 +568,13 @@ server.tool(
           const [dd, mm, yyyy] = (e.date || "").split("-");
           return new Date(`${yyyy}-${mm}-${dd}`) >= cutoff;
         });
+        if (history.length === 0) {
+          return {
+            code: scheme_codes[i],
+            name: d.meta?.scheme_name,
+            error: `No NAV data in the last ${days} days — scheme may be invalid or discontinued`,
+          };
+        }
         const latest = parseFloat(history[0]?.nav || "0");
         const oldest = parseFloat(history[history.length - 1]?.nav || "0");
         const returnPct = oldest > 0 ? +((latest - oldest) / oldest * 100).toFixed(2) : null;
@@ -600,7 +619,8 @@ server.tool(
       const positions = results.map((r, i) => {
         const h = holdings[i];
         const invested = h.buyPrice * h.quantity;
-        if (r.status === "rejected" || !r.value) {
+        // a quote object without a price (suspended/delisted) is as useless as no quote
+        if (r.status === "rejected" || (r.value as any)?.regularMarketPrice == null) {
           // excluded from totals so P&L% is not skewed by a missing price
           failedCount++;
           return { symbol: h.symbol, quantity: h.quantity, buyPrice: h.buyPrice,
@@ -608,7 +628,7 @@ server.tool(
         }
         totalInvested += invested;
         const q: any = r.value;
-        const currentPrice = q.regularMarketPrice || 0;
+        const currentPrice = q.regularMarketPrice;
         const currentValue = currentPrice * h.quantity;
         const pnl = currentValue - invested;
         totalCurrent += currentValue;
@@ -623,7 +643,7 @@ server.tool(
         };
       });
       positions.forEach((p: any) => {
-        if (p.currentValue && totalCurrent > 0) {
+        if (typeof p.currentValue === "number" && totalCurrent > 0) {
           p.allocation = +((p.currentValue / totalCurrent) * 100).toFixed(2);
         }
       });
